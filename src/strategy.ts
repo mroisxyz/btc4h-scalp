@@ -1,7 +1,6 @@
 import type { Hello, BarsState, Batch, OrderInput } from '../vendor/makefun-bars.ts';
 import * as CFG from './config.ts';
 
-// REV-2: counters are closure-local and deterministic; no clock, env, fills or randomness.
 export interface Strategy {
   onBatch(state: BarsState, batch: Batch): OrderInput[];
 }
@@ -21,7 +20,7 @@ export function createStrategy(hello: Hello): Strategy {
   let pendingBuyback = false;
   let lastFillerSeq = -1000;
 
-  // EMA(89): seed with the mean of the first 89 closes, then 2/(89+1) recursion in float64.
+  // EMA(120): seed with the mean of the first 120 closes, then 2/(120+1) recursion in float64.
   let seedSum = 0;
   let seedCount = 0;
   let ema = 0;
@@ -62,7 +61,7 @@ export function createStrategy(hello: Hello): Strategy {
       const close = closeBig === null ? 0 : Number(closeBig);
       const orders: OrderInput[] = [];
 
-      // Kill switch in integer math: 100 * equity < 92 * peak.
+      // Kill switch in integer math: 100 * equity < 97 * peak.
       if (!halted && coreHeld && CFG.KILL_DRAWDOWN_DM * state.equity < CFG.KILL_DRAWDOWN_NUM * peak) {
         const pos = state.positions.get(symbol);
         if (pos !== undefined && pos.qty > 0n) orders.push(sell(pos.qty));
@@ -75,7 +74,8 @@ export function createStrategy(hello: Hello): Strategy {
 
       if (halted) {
         if (close > 0 && (haltLow === 0 || close < haltLow)) haltLow = close;
-        // Re-entry: two consecutive closes above EMA(89) and >= 1% off the halt low.
+        // Re-entry: two consecutive closes above EMA(120) and >= 1% off the halt low.
+        // V1 intent: EMA120 over closed closes filters noise before re-entering after a halt.
         const bounced = close > 0 && close * CFG.REENTER_BOUNCE_DM >= CFG.REENTER_BOUNCE_NUM * haltLow;
         aboveStreak = emaReady && close > ema && bounced ? aboveStreak + 1 : 0;
         if (aboveStreak >= CFG.REENTER_BARS) {
@@ -102,12 +102,15 @@ export function createStrategy(hello: Hello): Strategy {
           orders.push(buy(spend));
           coreHeld = true;
         }
-      } else if (sentOrders < CFG.TARGET_ORDERS && state.seq - lastFillerSeq >= CFG.FILLER_GAP_BARS) {
+      // V1 intent: reserve the final order slot for the paired buyback before stopping fillers.
+      } else if (sentOrders + 1 < CFG.TARGET_ORDERS && state.seq - lastFillerSeq >= CFG.FILLER_GAP_BARS) {
         // Slice sizing: sliceQuote * 10^(qty_scale+price_scale) / (close * 10^quote_scale).
         const pos = state.positions.get(symbol);
         if (pos !== undefined && pos.qty > 0n && closeBig !== null && closeBig > 0n
             && state.value(symbol, pos.qty) >= CFG.MIN_POSITION_VALUE) {
-          let qty = (CFG.SLICE_QUOTE_UNITS * qtyPriceScale) / (closeBig * quoteScale);
+          // Round up by one base unit so the sell's value clears the harness minimum notional.
+          const denom = closeBig * quoteScale;
+          let qty = (CFG.SLICE_QUOTE_UNITS * qtyPriceScale + denom - 1n) / denom;
           if (qty > pos.qty) qty = pos.qty;
           if (qty > 0n) {
             orders.push(sell(qty));
